@@ -287,7 +287,7 @@ def demo_match_rows(con):
         """
         SELECT id, title, team_a, team_b, status, created_at
         FROM matches
-        WHERE id='demo' OR id LIKE 'demo-%'
+        WHERE id='demo' OR id LIKE 'demo-%%'
         """
     ).fetchall()
     return [
