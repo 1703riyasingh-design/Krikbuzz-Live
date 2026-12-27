@@ -20,7 +20,6 @@ import {
 import './style.css';
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:8000';
-const MATCH = 'demo';
 const AUTH_EXPIRED_EVENT = 'kb-auth-expired';
 
 // API helper
@@ -72,13 +71,15 @@ function App() {
   const [user, setUser] = useState(() =>
     JSON.parse(localStorage.getItem('kb_user') || 'null')
   );
+  const [match, setMatch] = useState(null);
 
   const [score, setScore] = useState({
     runs: 0,
     wickets: 0,
     overs: '0.0',
     legalBalls: 0,
-    runRate: 0
+    runRate: 0,
+    innings: 1
   });
 
   const [balls, setBalls] = useState([]);
@@ -101,9 +102,10 @@ function App() {
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [lastSeq, setLastSeq] = useState(0);
 
   const socket = useRef(null);
+  const activeMatchRef = useRef(null);
+  const matchId = match?.id;
 
   useEffect(() => {
     const handleExpiredSession = () => {
@@ -121,62 +123,117 @@ function App() {
   }, []);
 
   // Refresh match data
-  const refresh = async () => {
+  const refresh = async (targetMatchId = activeMatchRef.current) => {
+    if (!targetMatchId) return;
+
     try {
       const [s, b, l, c] = await Promise.all([
-        req(`/api/matches/${MATCH}/score`),
-        req(`/api/matches/${MATCH}/balls?since=0`),
-        req(`/api/matches/${MATCH}/leaderboard`),
-        req(`/api/matches/${MATCH}/chat`)
+        req(`/api/matches/${targetMatchId}/score`),
+        req(`/api/matches/${targetMatchId}/balls?since=0`),
+        req(`/api/matches/${targetMatchId}/leaderboard`),
+        req(`/api/matches/${targetMatchId}/chat`)
       ]);
 
+      if (activeMatchRef.current !== targetMatchId) return;
+
+      const currentBalls = b.balls || [];
       setScore(s);
-      setBalls(b.balls || []);
+      setBalls(currentBalls);
       setLeader(l.leaderboard || []);
       setMessages(c.messages || []);
 
-      setLastSeq(b.balls?.at(-1)?.seq || 0);
+      localStorage.setItem(
+        `kb_last_seq_${targetMatchId}`,
+        String(currentBalls.at(-1)?.seq || 0)
+      );
       setError('');
 
     } catch (e) {
-      setError(e.message);
+      if (activeMatchRef.current === targetMatchId) setError(e.message);
     }
   };
 
-  // Initial data and periodic refresh
+  // Follow the backend's active match and refresh its scoreboard.
   useEffect(() => {
-    refresh();
+    let cancelled = false;
+    let syncing = false;
 
-    const t = setInterval(() => {
-      req(`/api/matches/${MATCH}/score`)
-        .then(setScore)
-        .catch(() => {});
+    const syncActiveMatch = async () => {
+      if (syncing) return;
+      syncing = true;
 
-      req(`/api/matches/${MATCH}/leaderboard`)
-        .then(x => setLeader(x.leaderboard || []))
-        .catch(() => {});
+      try {
+        const result = await req('/api/matches/active');
+        if (cancelled) return;
 
-    }, 5000);
+        const nextMatch = result.match;
+        const changed = activeMatchRef.current !== nextMatch.id;
+        activeMatchRef.current = nextMatch.id;
+        setMatch(nextMatch);
 
-    return () => clearInterval(t);
+        if (nextMatch.status !== 'live') {
+          setTab(current => current === 'predict' ? 'live' : current);
+        }
+
+        if (changed) {
+          setScore({
+            runs: 0,
+            wickets: 0,
+            overs: '0.0',
+            legalBalls: 0,
+            runRate: 0,
+            innings: 1
+          });
+          setBalls([]);
+          setLeader([]);
+          setMessages([]);
+          setAnswer('');
+          setError('');
+          setTab('live');
+          await refresh(nextMatch.id);
+          return;
+        }
+
+        const [nextScore, nextLeaderboard] = await Promise.all([
+          req(`/api/matches/${nextMatch.id}/score`),
+          req(`/api/matches/${nextMatch.id}/leaderboard`)
+        ]);
+        if (cancelled || activeMatchRef.current !== nextMatch.id) return;
+        setScore(nextScore);
+        setLeader(nextLeaderboard.leaderboard || []);
+      } catch (e) {
+        if (!cancelled) setError(e.message);
+      } finally {
+        syncing = false;
+      }
+    };
+
+    syncActiveMatch();
+    const timer = setInterval(syncActiveMatch, 5000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, []);
 
   // WebSocket connection
   useEffect(() => {
+    if (!matchId) return undefined;
+
     let ws;
     let retry;
     let stopped = false;
+    const seqKey = `kb_last_seq_${matchId}`;
 
     const connect = () => {
       if (stopped) return;
 
-      const since = Number(
-        localStorage.getItem('kb_last_seq') || 0
-      );
+      const since = Number(localStorage.getItem(seqKey) || 0);
 
       ws = new WebSocket(
         API.replace(/^http/, 'ws') +
-        `/ws?matchId=${MATCH}&since=${since}`
+        `/ws?matchId=${encodeURIComponent(matchId)}&since=${since}`
       );
 
       socket.current = ws;
@@ -184,6 +241,7 @@ function App() {
       ws.onmessage = e => {
         try {
           const m = JSON.parse(e.data);
+          if (activeMatchRef.current !== matchId) return;
 
           if (m.type === 'ball') {
             setBalls(old =>
@@ -192,14 +250,13 @@ function App() {
                 : [...old, m.ball].sort((a, b) => a.seq - b.seq)
             );
 
-            setLastSeq(s => {
-              const next = Math.max(s, m.seq);
-              localStorage.setItem('kb_last_seq', String(next));
-              return next;
-            });
+            const lastSeq = Number(localStorage.getItem(seqKey) || 0);
+            localStorage.setItem(seqKey, String(Math.max(lastSeq, m.seq)));
 
-            req(`/api/matches/${MATCH}/score`)
-              .then(setScore)
+            req(`/api/matches/${matchId}/score`)
+              .then(nextScore => {
+                if (activeMatchRef.current === matchId) setScore(nextScore);
+              })
               .catch(() => {});
           }
 
@@ -244,7 +301,7 @@ function App() {
       clearTimeout(retry);
       ws?.close();
     };
-  }, []);
+  }, [matchId]);
 
   // Signup and login
   const submitAuth = async e => {
@@ -287,10 +344,10 @@ function App() {
   const sendChat = async e => {
     e.preventDefault();
 
-    if (!chat.trim()) return;
+    if (!matchId || !chat.trim()) return;
 
     try {
-      await req(`/api/matches/${MATCH}/chat`, {
+      await req(`/api/matches/${matchId}/chat`, {
         method: 'POST',
         body: JSON.stringify({
           text: chat.trim()
@@ -308,12 +365,12 @@ function App() {
   const ask = async e => {
     e.preventDefault();
 
-    if (!question.trim()) return;
+    if (!matchId || !question.trim()) return;
 
     setAnswer('Thinking...');
 
     try {
-      const d = await req(`/api/matches/${MATCH}/ask`, {
+      const d = await req(`/api/matches/${matchId}/ask`, {
         method: 'POST',
         body: JSON.stringify({ question })
       });
@@ -327,6 +384,11 @@ function App() {
 
   // Prediction
   const predict = async () => {
+    if (!matchId || match?.status !== 'live') {
+      setError('Predictions are closed for this match.');
+      return;
+    }
+
     const legalBalls = Number(score.legalBalls || 0);
 
     const completedOvers = Math.floor(legalBalls / 6);
@@ -335,19 +397,13 @@ function App() {
     const over =
       completedOvers + 1 + (ballsInCurrentOver > 0 ? 1 : 0);
 
-    console.log('DEBUG PREDICTION:', {
-      legalBalls,
-      over,
-      score
-    });
-
-    if (over > 50) {
-      setError(`Over ${over} is invalid. Demo match must be restarted.`);
+    if (over > 20) {
+      setError(`Over ${over} is invalid. This match has no further overs.`);
       return;
     }
 
     try {
-      await req(`/api/matches/${MATCH}/predictions`, {
+      await req(`/api/matches/${matchId}/predictions`, {
         method: 'POST',
         body: JSON.stringify({
           innings: Number(score.innings || 1),
@@ -394,6 +450,21 @@ function App() {
   const nextOver =
     Math.floor(legalBalls / 6) +
     (legalBalls % 6 === 0 ? 1 : 2);
+  const teamA = match?.team_a || 'India';
+  const teamB = match?.team_b || 'Australia';
+  const teamFlag = team => ({
+    India: '🇮🇳',
+    Australia: '🇦🇺'
+  }[team] || '🏏');
+  const matchStatus = match?.status || 'loading';
+  const matchStatusLabel = matchStatus === 'loading'
+    ? 'LOADING'
+    : matchStatus.toUpperCase();
+  const inningsLabel = currentInnings === 1
+    ? '1st'
+    : currentInnings === 2
+      ? '2nd'
+      : `${currentInnings}th`;
 
   return (
     <div className="app">
@@ -413,8 +484,8 @@ function App() {
 
         <div className="topright">
 
-          <span className="livepill">
-            <i /> LIVE DEMO
+          <span className={`livepill ${matchStatus === 'live' ? '' : 'offlinepill'}`}>
+            <i /> {match ? `${matchStatusLabel} · ${match.id.toUpperCase()}` : 'LOADING MATCH'}
           </span>
 
           {user ? (
@@ -448,34 +519,34 @@ function App() {
 
         {/* Match scoreboard */}
 
-        <section className="hero">
+        <section className={`hero ${matchStatus === 'completed' ? 'completed' : ''}`}>
 
           <div className="hero-tag">
             <Radio size={14} />
-            INTERNATIONAL FRIENDLY · LIVE
+            INTERNATIONAL FRIENDLY · {matchStatusLabel}
           </div>
 
           <div className="matchtitle">
 
             <div>
-              <span className="flag">🇮🇳</span>
-              <h1>IND</h1>
-              <small>INDIA</small>
+              <span className="flag">{teamFlag(teamA)}</span>
+              <h1>{teamA.slice(0, 3).toUpperCase()}</h1>
+              <small>{teamA.toUpperCase()}</small>
             </div>
 
             <div className="versus">
               <span>VS</span>
               <b>
-                {Number(score.innings || 1) === 1
-                  ? '1st INNINGS'
-                  : '2nd INNINGS'}
+                {matchStatus === 'completed'
+                  ? 'MATCH COMPLETE'
+                  : `${inningsLabel} INNINGS`}
               </b>
             </div>
 
             <div>
-              <span className="flag">🇦🇺</span>
-              <h1>AUS</h1>
-              <small>AUSTRALIA</small>
+              <span className="flag">{teamFlag(teamB)}</span>
+              <h1>{teamB.slice(0, 3).toUpperCase()}</h1>
+              <small>{teamB.toUpperCase()}</small>
             </div>
 
           </div>
@@ -539,6 +610,7 @@ function App() {
             <button
               key={id}
               className={tab === id ? 'active' : ''}
+              disabled={id === 'predict' && matchStatus !== 'live'}
               onClick={() => setTab(id)}
             >
               <I size={16} />
@@ -667,7 +739,7 @@ function App() {
                   Reconnects replay missed sequence numbers.
                 </p>
 
-                <button className="textbtn" onClick={refresh}>
+                <button className="textbtn" onClick={() => refresh()}>
                   Sync match data <RefreshCw size={14} />
                 </button>
 
@@ -723,10 +795,14 @@ function App() {
 
             <button
               className="primary"
-              disabled={!user}
+              disabled={!user || matchStatus !== 'live'}
               onClick={predict}
             >
-              {user ? 'Submit prediction' : 'Sign in to predict'}
+              {!user
+                ? 'Sign in to predict'
+                : matchStatus === 'live'
+                  ? 'Submit prediction'
+                  : 'Predictions closed'}
               <ChevronRight size={17} />
             </button>
 

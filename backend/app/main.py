@@ -274,6 +274,103 @@ def init_db():
         con.close()
 
 
+def demo_match_number(match_id):
+    if match_id == "demo":
+        return 1
+
+    match = re.fullmatch(r"demo-(\d+)", str(match_id))
+    return int(match.group(1)) if match else 0
+
+
+def demo_match_rows(con):
+    rows = con.execute(
+        """
+        SELECT id, title, team_a, team_b, status, created_at
+        FROM matches
+        WHERE id='demo' OR id LIKE 'demo-%'
+        """
+    ).fetchall()
+    return [
+        rowdict(row)
+        for row in rows
+        if demo_match_number(row["id"])
+    ]
+
+
+def get_active_demo_match():
+    con = db()
+    try:
+        rows = demo_match_rows(con)
+        active = [row for row in rows if row["status"] == "live"]
+        if active:
+            return max(active, key=lambda row: demo_match_number(row["id"]))
+        if rows:
+            return max(rows, key=lambda row: demo_match_number(row["id"]))
+        return None
+    finally:
+        con.close()
+
+
+def ensure_active_demo_match():
+    con = db()
+    try:
+        matches = demo_match_rows(con)
+        active = [row for row in matches if row["status"] == "live"]
+        if active:
+            return max(active, key=lambda row: demo_match_number(row["id"]))
+
+        if not matches:
+            return None
+
+        latest = max(
+            matches,
+            key=lambda row: demo_match_number(row["id"]),
+        )
+        if latest["status"] != "completed":
+            return None
+
+        next_number = max(
+            demo_match_number(row["id"])
+            for row in matches
+        ) + 1
+        match_id = f"demo-{next_number}"
+        title = (
+            f"{latest['team_a']} vs {latest['team_b']} "
+            f"- Live Demo {next_number}"
+        )
+
+        con.execute(
+            """
+            INSERT INTO matches(id, title, team_a, team_b, status, created_at)
+            VALUES(?, ?, ?, ?, 'live', ?)
+            ON CONFLICT(id) DO NOTHING
+            """,
+            (
+                match_id,
+                title,
+                latest["team_a"],
+                latest["team_b"],
+                now(),
+            ),
+        )
+        con.commit()
+
+        created = con.execute(
+            """
+            SELECT id, title, team_a, team_b, status, created_at
+            FROM matches
+            WHERE id=?
+            """,
+            (match_id,),
+        ).fetchone()
+        return rowdict(created)
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
 # =========================================================
 # WEBSOCKET HUB
 # =========================================================
@@ -376,7 +473,7 @@ class Login(BaseModel):
 
 class PredictionIn(BaseModel):
     innings: int = Field(ge=1, le=2)
-    over: int = Field(ge=1, le=50)
+    over: int = Field(ge=1, le=MAX_OVERS)
     bucket: str
 
 
@@ -402,25 +499,14 @@ async def startup():
         print("Auto simulator disabled.")
         return
 
-    con = db()
-    try:
-        match = con.execute(
-            "SELECT status FROM matches WHERE id='demo'"
-        ).fetchone()
-    finally:
-        con.close()
-
+    match = ensure_active_demo_match()
     if not match:
-        print("Demo match not found.")
-        return
-
-    if match["status"] != "live":
-        print("Demo match is not live. Simulator not started.")
+        print("No active demo match available. Simulator not started.")
         return
 
     if simulator_task is None or simulator_task.done():
-        simulator_task = asyncio.create_task(simulator())
-        print("Demo simulator started.")
+        simulator_task = asyncio.create_task(simulator(match["id"]))
+        print(f"Demo simulator started for {match['id']}.")
 
 
 @app.on_event("shutdown")
@@ -523,11 +609,19 @@ def matches():
     con = db()
     try:
         rows = con.execute(
-            "SELECT * FROM matches ORDER BY created_at DESC"
+            "SELECT * FROM matches ORDER BY created_at DESC, id DESC"
         ).fetchall()
         return {"matches": [rowdict(row) for row in rows]}
     finally:
         con.close()
+
+
+@app.get("/api/matches/active")
+def active_match():
+    match = get_active_demo_match()
+    if not match:
+        raise HTTPException(404, "No demo match found")
+    return {"match": match}
 
 
 def score_state(match_id):
@@ -1030,14 +1124,33 @@ async def add_ball(match_id="demo"):
 # =========================================================
 # AUTOMATIC SIMULATOR - CONTINUOUS
 # =========================================================
-async def simulator():
+async def simulator(match_id):
     while True:
         try:
-            ball = await add_ball("demo")
+            ball = await add_ball(match_id)
 
             if ball is None:
-                print("Demo match completed or stopped.")
-                return
+                next_match = ensure_active_demo_match()
+
+                if not next_match:
+                    print("No next demo match available. Simulator stopped.")
+                    return
+
+                if next_match["id"] == match_id:
+                    print(f"Simulator stopped for {match_id}.")
+                    return
+
+                match_id = next_match["id"]
+                print(f"Demo simulator continuing with {match_id}.")
+
+                await hub.broadcast(
+                    match_id,
+                    {
+                        "type": "match_started",
+                        "match": next_match,
+                    },
+                )
+                continue
 
         except asyncio.CancelledError:
             raise
@@ -1147,14 +1260,25 @@ def predict(
                 "Predictions are only allowed for the current innings."
             )
 
-        legal = con.execute(
+        inning_stats = con.execute(
             """
-            SELECT COUNT(*) AS n
+            SELECT
+                COUNT(*) FILTER (WHERE legal=1) AS legal,
+                COALESCE(SUM(wicket), 0) AS wickets
             FROM balls
-            WHERE match_id=? AND innings=? AND legal=1
+            WHERE match_id=? AND innings=?
             """,
             (match_id, body.innings),
-        ).fetchone()["n"]
+        ).fetchone()
+
+        legal = inning_stats["legal"]
+        wickets = inning_stats["wickets"]
+
+        if legal >= MAX_OVERS * 6 or wickets >= 10:
+            raise HTTPException(
+                409,
+                "This innings is complete. Predictions are closed."
+            )
 
         current_over = legal // 6 + 1
         open_over = (

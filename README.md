@@ -75,6 +75,7 @@ Then sign out and sign in again so the new token contains the admin role. Admin-
 - `POST /api/auth/signup` `{email,password,name}`
 - `POST /api/auth/login` `{email,password}`
 - `GET /api/matches`
+- `GET /api/matches/active`
 - `GET /api/matches/{id}/balls?since=<seq>`
 - `GET /api/matches/{id}/score`
 - `WS /ws?matchId=<id>&since=<seq>`
@@ -87,7 +88,7 @@ Then sign out and sign in again so the new token contains the admin role. Admin-
 
 ## Important implementation notes / honest limitations
 
-1. The simulator is a demo generator, not a real cricket data provider. It produces a synthetic innings and runs continuously.
+1. The simulator is a demo generator, not a real cricket data provider. It produces synthetic matches continuously; completed matches and their history are retained while the next match is created as `demo-2`, `demo-3`, and so on. The frontend follows `GET /api/matches/active`.
 2. SQLite is used for zero-setup local evaluation. For production or high concurrency, migrate to PostgreSQL and add Redis pub/sub for multi-instance WebSocket fan-out.
 3. The in-process WebSocket hub is single-instance. It is not sufficient for the evaluation's 50-client/1-second target across multiple server instances without load testing and Redis coordination.
 4. The WebSocket endpoint replays persisted balls after `since` before receiving live events. For strict no-gap replay/live handoff under concurrent writes, use a per-match event lock or Redis stream cursor in production.
