@@ -1,11 +1,24 @@
-.venv/
+# Python
 __pycache__/
-*.pyc
-*.db
-node_modules/
-dist/
-.env*
+*.py[cod]
+.venv/
+venv/
+
+# Environment files
+.env
+.env.*
 !.env.example
 *.env
-*.env.*
-!.env.example
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# Secrets and logs
+*.log
