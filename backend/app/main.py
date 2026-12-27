@@ -1100,8 +1100,6 @@ async def websocket_endpoint(
         pass
     finally:
         hub.disconnect(matchId, ws)
-
-
 # =========================================================
 # PREDICTIONS
 # =========================================================
@@ -1113,7 +1111,10 @@ def predict(
     user=Depends(current_user),
 ):
     if body.bucket not in ["0-5", "6-10", "11+"]:
-        raise HTTPException(422, "bucket must be 0-5, 6-10 or 11+")
+        raise HTTPException(
+            422,
+            "bucket must be 0-5, 6-10 or 11+"
+        )
 
     con = db()
     try:
@@ -1124,8 +1125,27 @@ def predict(
 
         if not match:
             raise HTTPException(404, "Match not found")
+
         if match["status"] != "live":
-            raise HTTPException(409, "Match is not live. Predictions are closed.")
+            raise HTTPException(
+                409,
+                "Match is not live. Predictions are closed."
+            )
+
+        current_innings = con.execute(
+            """
+            SELECT COALESCE(MAX(innings), 1) AS innings
+            FROM balls
+            WHERE match_id=?
+            """,
+            (match_id,),
+        ).fetchone()["innings"]
+
+        if body.innings != current_innings:
+            raise HTTPException(
+                409,
+                "Predictions are only allowed for the current innings."
+            )
 
         legal = con.execute(
             """
@@ -1137,7 +1157,10 @@ def predict(
         ).fetchone()["n"]
 
         current_over = legal // 6 + 1
-        open_over = current_over if legal % 6 == 0 else current_over + 1
+        open_over = (
+            current_over if legal % 6 == 0
+            else current_over + 1
+        )
 
         if body.over != open_over:
             raise HTTPException(
@@ -1152,8 +1175,16 @@ def predict(
             )
             VALUES(?, ?, ?, ?, ?, ?)
             """,
-            (user["id"], match_id, body.innings, body.over, body.bucket, now()),
+            (
+                user["id"],
+                match_id,
+                body.innings,
+                body.over,
+                body.bucket,
+                now(),
+            ),
         )
+
         con.commit()
 
         return {
@@ -1165,10 +1196,12 @@ def predict(
 
     except IntegrityError:
         con.rollback()
-        raise HTTPException(409, "One prediction per fan per over")
+        raise HTTPException(
+            409,
+            "One prediction per fan per over"
+        )
     finally:
         con.close()
-
 
 # =========================================================
 # LEADERBOARD
