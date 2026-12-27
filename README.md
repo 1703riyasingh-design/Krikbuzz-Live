@@ -11,7 +11,7 @@ Real-time cricket match simulator with live scoreboard, ball-by-ball commentary,
 - Sequenced ball storage, REST replay and WebSocket delivery
 - Predictions, over locking, scoring and leaderboard
 - Fan chat, 5 messages / 10 seconds rate limit and moderation
-- Optional Gemini integration for ball commentary, chat moderation and grounded Q&A
+- Optional Gemini integration for chat moderation and grounded Q&A; ball commentary is generated locally to avoid per-delivery API calls
 - Health endpoint, docs and quick smoke tests
 
 ## Run locally
@@ -48,7 +48,7 @@ Open http://localhost:5173.
 
 ### 3. Optional Gemini AI
 
-Set `GEMINI_API_KEY` in the backend process environment. Without a key, the app uses deterministic, data-only fallback commentary and Q&A. Do not put the Gemini key in frontend environment variables.
+Set `GEMINI_API_KEY` in the backend process environment. Without a key or when Gemini quota is exhausted, Ask Match answers supported questions from recorded deliveries locally. Ball commentary is always generated locally. Do not put the Gemini key in frontend environment variables.
 The default model is `gemini-3.5-flash-lite`. Retired `gemini-2.5-flash` and `gemini-2.0-flash` settings are automatically mapped to this replacement. Restart the backend after changing its environment.
 
 PowerShell example:
@@ -91,7 +91,7 @@ Then sign out and sign in again so the new token contains the admin role. Admin-
 2. SQLite is used for zero-setup local evaluation. For production or high concurrency, migrate to PostgreSQL and add Redis pub/sub for multi-instance WebSocket fan-out.
 3. The in-process WebSocket hub is single-instance. It is not sufficient for the evaluation's 50-client/1-second target across multiple server instances without load testing and Redis coordination.
 4. The WebSocket endpoint replays persisted balls after `since` before receiving live events. For strict no-gap replay/live handoff under concurrent writes, use a per-match event lock or Redis stream cursor in production.
-5. Gemini calls are asynchronous and commentary is generated after the ball is stored and broadcast, so AI latency does not block the delivery event.
+5. Gemini is only called for chat moderation and Ask Match. Ball commentary is generated locally, so deliveries never wait for Gemini.
 6. The included moderation has a deterministic local fallback and optional Gemini check. For production, use a dedicated moderation policy/service and stronger abuse classification.
 7. Do not deploy with the default JWT secret. Configure HTTPS, secure secrets, database backups, request logging, and rate limiting at the edge.
 

@@ -3,12 +3,9 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
-
-# Environment files
 .env
 .env.*
 !.env.example
-*.env
 
 # Database
 *.db

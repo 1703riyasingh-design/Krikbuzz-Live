@@ -544,19 +544,48 @@ def score_state(match_id):
     finally:
         con.close()
 
-    total = sum(row["runs"] + row["extras"] for row in rows)
-    wickets = sum(row["wicket"] for row in rows)
-    legal = sum(row["legal"] for row in rows)
+    all_balls = [rowdict(row) for row in rows]
+
+    innings = max(
+        (row["innings"] for row in all_balls),
+        default=1
+    )
+
+    current_balls = [
+        row for row in all_balls
+        if row["innings"] == innings
+    ]
+
+    total = sum(row["runs"] + row["extras"] for row in current_balls)
+    wickets = sum(row["wicket"] for row in current_balls)
+    legal = sum(row["legal"] for row in current_balls)
+
     overs = f"{legal // 6}.{legal % 6}"
     run_rate = round(total / (legal / 6), 2) if legal else 0
 
+    innings_scores = {}
+
+    for inning_no in (1, 2):
+        inning_balls = [
+            row for row in all_balls
+            if row["innings"] == inning_no
+        ]
+
+        innings_scores[str(inning_no)] = {
+            "runs": sum(row["runs"] + row["extras"] for row in inning_balls),
+            "wickets": sum(row["wicket"] for row in inning_balls),
+            "legalBalls": sum(row["legal"] for row in inning_balls),
+        }
+
     return {
+        "innings": innings,
         "runs": total,
         "wickets": wickets,
         "overs": overs,
         "runRate": run_rate,
         "legalBalls": legal,
-        "balls": rows,
+        "inningsScores": innings_scores,
+        "balls": current_balls,
     }
 
 
@@ -611,8 +640,19 @@ async def ai_text(prompt, fallback):
             )
 
             if response.status_code != 200:
-                print("Gemini HTTP Status:", response.status_code)
-                print("Gemini Response:", response.text[:2000])
+                try:
+                    error_body = response.json()
+                except ValueError:
+                    error_body = {}
+
+                if is_gemini_quota_error(response.status_code, error_body):
+                    print(
+                        f"Gemini quota/rate limit reached "
+                        f"(HTTP {response.status_code}); using fallback."
+                    )
+                else:
+                    print("Gemini HTTP Status:", response.status_code)
+                    print("Gemini Response:", response.text[:2000])
                 return fallback
 
             data = response.json()
@@ -632,6 +672,149 @@ async def ai_text(prompt, fallback):
         print("AI ERROR TYPE:", type(error).__name__)
         print("AI ERROR DETAILS:", repr(error))
         return fallback
+
+
+def is_gemini_quota_error(status_code, response_body):
+    error = (
+        response_body.get("error", {})
+        if isinstance(response_body, dict)
+        else {}
+    )
+    if not isinstance(error, dict):
+        error = {}
+
+    provider_status = str(error.get("status", "")).upper()
+    message = str(error.get("message", "")).casefold()
+
+    return (
+        status_code == 429
+        or provider_status in {"RESOURCE_EXHAUSTED", "QUOTA_EXCEEDED"}
+        or "quota" in message
+        or "rate limit" in message
+        or "rate-limit" in message
+    )
+
+
+def local_match_answer(question, match_data):
+    normalized = re.sub(
+        r"\s+",
+        " ",
+        re.sub(r"[.!?,;:]+", " ", question.casefold()),
+    ).strip()
+    score = match_data["score"]
+    innings = score["innings"]
+    top_scorers = match_data["top_scorers"]
+
+    top_scorer_question = any(
+        phrase in normalized
+        for phrase in (
+            "top scorer",
+            "highest scorer",
+            "leading scorer",
+            "most runs",
+            "top batter",
+            "top batsman",
+            "sabse zyada run",
+            "sabse jyada run",
+            "सबसे ज्यादा रन",
+            "सबसे ज़्यादा रन",
+        )
+    )
+
+    if top_scorer_question:
+        if not top_scorers:
+            return f"No batter has scored runs in innings {innings} yet."
+
+        scorer = top_scorers[0]
+        return (
+            f"{scorer['player']} is the top scorer in innings {innings} "
+            f"with {scorer['runs']} runs from {scorer['balls_faced']} balls."
+        )
+
+    if (
+        "run rate" in normalized
+        or "runrate" in normalized
+        or re.search(r"\bcrr\b", normalized)
+        or "रन रेट" in normalized
+    ):
+        return f"The current run rate is {score['run_rate']}."
+
+    if (
+        re.search(r"\bwickets?\b", normalized)
+        or re.search(r"\bdismissals?\b", normalized)
+        or "कितने विकेट" in normalized
+        or "कुल विकेट" in normalized
+    ):
+        return f"Innings {innings} has lost {score['wickets']} wickets."
+
+    has_four = (
+        bool(re.search(r"\bfours?\b", normalized))
+        or "chauka" in normalized
+        or "चौका" in normalized
+        or "चौके" in normalized
+    )
+    has_six = (
+        bool(re.search(r"\bsixes?\b", normalized))
+        or "chhakka" in normalized
+        or "छक्का" in normalized
+        or "छक्के" in normalized
+    )
+    boundaries = match_data["boundaries"]
+
+    if has_four and has_six:
+        return (
+            f"Innings {innings} has {boundaries['fours']} fours "
+            f"and {boundaries['sixes']} sixes."
+        )
+    if has_four:
+        return f"Innings {innings} has {boundaries['fours']} fours."
+    if has_six:
+        return f"Innings {innings} has {boundaries['sixes']} sixes."
+    if "boundary" in normalized or "boundaries" in normalized:
+        return (
+            f"Innings {innings} has {boundaries['fours']} fours "
+            f"and {boundaries['sixes']} sixes."
+        )
+
+    if (
+        "over" in normalized
+        and (
+            "how many" in normalized
+            or "current" in normalized
+            or "overs" in normalized
+        )
+    ):
+        return f"Innings {innings} is {score['overs']} overs completed."
+
+    if (
+        re.search(r"\bruns?\b", normalized)
+        or "score" in normalized
+        or "कुल रन" in normalized
+        or "कितने रन" in normalized
+        or "कितना रन" in normalized
+    ):
+        return (
+            f"Innings {innings} has scored {score['total_runs']} runs "
+            f"for {score['wickets']} wickets in {score['overs']} overs."
+        )
+
+    recent = match_data["recent_deliveries"]
+    if recent and any(
+        phrase in normalized
+        for phrase in ("last ball", "last delivery", "recent delivery")
+    ):
+        ball = recent[-1]
+        outcome = "wicket" if ball["wicket"] else f"{ball['runs']} run(s)"
+        return (
+            f"The latest recorded delivery was over {ball['over']}, "
+            f"ball {ball['ball']}: {outcome}."
+        )
+
+    return (
+        "Gemini is unavailable or out of quota. I can still answer questions "
+        "about the current score, top scorer, wickets, overs, run rate, "
+        "fours, sixes, and the latest delivery."
+    )
 
 
 # =========================================================
@@ -737,26 +920,37 @@ async def add_ball(match_id="demo"):
         ).fetchone()
 
         seq = last["seq"] + 1 if last else 1
+        innings = last["innings"] if last else 1
 
-        # Each demo innings has 20 overs. After innings 2, the
-        # demo cycles back to innings 1 so the live feed continues.
-        if last:
-            innings = last["innings"]
-            legal_count = con.execute(
-                """
-                SELECT COUNT(*) AS n
-                FROM balls
-                WHERE match_id=? AND innings=? AND legal=1
-                """,
-                (match_id, innings),
-            ).fetchone()["n"]
+        inning_stats = con.execute(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE legal=1) AS legal_count,
+                COALESCE(SUM(wicket), 0) AS wickets
+            FROM balls
+            WHERE match_id=? AND innings=?
+            """,
+            (match_id, innings),
+        ).fetchone()
 
-            if legal_count >= MAX_OVERS * 6:
-                innings = 2 if innings == 1 else 1
+        legal_count = inning_stats["legal_count"]
+        wickets = inning_stats["wickets"]
+
+        # Innings ends after 20 overs or 10 wickets.
+        if legal_count >= MAX_OVERS * 6 or wickets >= 10:
+
+            if innings == 1:
+                innings = 2
                 legal_count = 0
-        else:
-            innings = 1
-            legal_count = 0
+
+            else:
+                con.execute(
+                    "UPDATE matches SET status='completed' WHERE id=?",
+                    (match_id,),
+                )
+                con.commit()
+                print(f"Match {match_id} completed.")
+                return None
 
         over_no = legal_count // 6 + 1
         ball_no = legal_count % 6 + 1
@@ -765,13 +959,17 @@ async def add_ball(match_id="demo"):
             [0, 1, 2, 3, 4, 6],
             [28, 34, 12, 3, 16, 7],
         )[0]
+
         wicket = 1 if random.random() < 0.045 else 0
 
         batter = random.choice([
-            "R. Sharma", "V. Kohli", "S. Gill", "H. Pandya", "S. Iyer"
+            "R. Sharma", "V. Kohli", "S. Gill",
+            "H. Pandya", "S. Iyer"
         ])
+
         bowler = random.choice([
-            "P. Cummins", "M. Starc", "J. Hazlewood", "A. Zampa"
+            "P. Cummins", "M. Starc",
+            "J. Hazlewood", "A. Zampa"
         ])
 
         ball = {
@@ -789,6 +987,7 @@ async def add_ball(match_id="demo"):
         }
 
         fallback = ball_commentary(ball)
+
         cur = con.execute(
             """
             INSERT INTO balls(
@@ -807,11 +1006,13 @@ async def add_ball(match_id="demo"):
 
         ball["id"] = cur.lastrowid
         ball["commentary"] = fallback
+
         con.commit()
 
     except Exception:
         con.rollback()
         raise
+
     finally:
         con.close()
 
@@ -820,8 +1021,6 @@ async def add_ball(match_id="demo"):
         {"type": "ball", "seq": seq, "ball": ball},
     )
 
-    asyncio.create_task(update_commentary(ball))
-
     if ball_no == 6:
         score_predictions(match_id, innings, over_no)
 
@@ -829,57 +1028,20 @@ async def add_ball(match_id="demo"):
 
 
 # =========================================================
-# AI COMMENTARY UPDATE
-# =========================================================
-
-async def update_commentary(ball):
-    prompt = (
-        "Write one short factual cricket commentary line using only "
-        f"these facts: batter {ball['batter']}, bowler {ball['bowler']}, "
-        f"runs {ball['runs']}, wicket {ball['wicket']}. "
-        "Do not add other statistics."
-    )
-
-    commentary = await ai_text(prompt, ball_commentary(ball))
-
-    con = db()
-    try:
-        con.execute(
-            """
-            UPDATE balls SET commentary=?
-            WHERE match_id=? AND seq=?
-            """,
-            (commentary, ball["match_id"], ball["seq"]),
-        )
-        con.commit()
-    finally:
-        con.close()
-
-    await hub.broadcast(
-        ball["match_id"],
-        {
-            "type": "commentary",
-            "seq": ball["seq"],
-            "commentary": commentary,
-        },
-    )
-
-
-# =========================================================
 # AUTOMATIC SIMULATOR - CONTINUOUS
 # =========================================================
-
 async def simulator():
     while True:
         try:
             ball = await add_ball("demo")
+
             if ball is None:
-                print("Demo match is not available or not live.")
-                await asyncio.sleep(BALL_INTERVAL)
-                continue
+                print("Demo match completed or stopped.")
+                return
 
         except asyncio.CancelledError:
             raise
+
         except Exception as error:
             print("Simulator error:", repr(error))
 
@@ -1195,14 +1357,23 @@ async def ask(
             "mode": "fallback",
         }
 
-    total_runs = sum(ball["runs"] + ball["extras"] for ball in balls)
-    wickets = sum(ball["wicket"] for ball in balls)
-    legal_balls = sum(ball["legal"] for ball in balls)
+    all_balls = [rowdict(ball) for ball in balls]
+    current_innings = max(ball["innings"] for ball in all_balls)
+    current_balls = [
+        ball for ball in all_balls
+        if ball["innings"] == current_innings
+    ]
+
+    total_runs = sum(
+        ball["runs"] + ball["extras"] for ball in current_balls
+    )
+    wickets = sum(ball["wicket"] for ball in current_balls)
+    legal_balls = sum(ball["legal"] for ball in current_balls)
     overs = f"{legal_balls // 6}.{legal_balls % 6}"
     run_rate = round(total_runs / (legal_balls / 6), 2) if legal_balls else 0
 
     batter_stats = {}
-    for ball in balls:
+    for ball in current_balls:
         name = ball["batter"]
         if name not in batter_stats:
             batter_stats[name] = {
@@ -1230,8 +1401,8 @@ async def ask(
     )
 
     over_stats = {}
-    for ball in balls:
-        key = f"Innings {ball['innings']} - Over {ball['over_no']}"
+    for ball in current_balls:
+        key = f"Over {ball['over_no']}"
         if key not in over_stats:
             over_stats[key] = {"runs": 0, "wickets": 0, "balls": 0}
 
@@ -1250,8 +1421,13 @@ async def ask(
             "extras": ball["extras"],
             "wicket": ball["wicket"],
         }
-        for ball in balls[-12:]
+        for ball in current_balls[-12:]
     ]
+
+    boundaries = {
+        "fours": sum(ball["runs"] == 4 for ball in current_balls),
+        "sixes": sum(ball["runs"] == 6 for ball in current_balls),
+    }
 
     match_data = {
         "match": {
@@ -1261,26 +1437,21 @@ async def ask(
             "status": match["status"],
         },
         "score": {
+            "innings": current_innings,
             "total_runs": total_runs,
             "wickets": wickets,
             "overs": overs,
             "legal_balls": legal_balls,
             "run_rate": run_rate,
         },
+        "boundaries": boundaries,
         "top_scorers": top_scorers,
         "over_statistics": over_stats,
         "recent_deliveries": recent_balls,
-        "recorded_deliveries": len(balls),
+        "recorded_deliveries": len(current_balls),
     }
 
-    if not GEMINI_API_KEY:
-        return {
-            "answer": (
-                "AI service is not configured. Please configure "
-                "GEMINI_API_KEY to ask natural language match questions."
-            ),
-            "mode": "fallback",
-        }
+    local_answer = local_match_answer(body.question, match_data)
 
     prompt = f"""
 You are Krikbuzz Live's cricket match assistant.
@@ -1296,6 +1467,8 @@ Rules:
 6. If the user asks for analysis, provide a short explanation.
 7. Keep the answer clear, friendly and concise.
 8. Do not claim a player is out unless recorded data supports it.
+The score and player statistics describe the current innings. The innings
+number and boundary totals are included in the supplied match data.
 
 MATCH DATA:
 {json.dumps(match_data, ensure_ascii=False)}
@@ -1304,10 +1477,12 @@ USER QUESTION:
 {body.question}
 """
 
-    fallback = (
-        "Sorry, I could not generate an AI answer right now. Please try again."
-    )
-    answer = await ai_text(prompt, fallback)
+    if not GEMINI_API_KEY:
+        return {"answer": local_answer, "mode": "local"}
+
+    answer = await ai_text(prompt, "")
+    if not answer:
+        return {"answer": local_answer, "mode": "local"}
 
     return {"answer": answer, "mode": "ai"}
 

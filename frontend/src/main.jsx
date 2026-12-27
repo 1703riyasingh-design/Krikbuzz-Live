@@ -21,6 +21,7 @@ import './style.css';
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:8000';
 const MATCH = 'demo';
+const AUTH_EXPIRED_EVENT = 'kb-auth-expired';
 
 // API helper
 async function req(path, opts = {}) {
@@ -41,6 +42,15 @@ async function req(path, opts = {}) {
 
   if (!response.ok) {
     const detail = data.detail;
+    const sessionExpired =
+      response.status === 401 &&
+      ['Bearer token required', 'Invalid or expired token'].includes(detail);
+
+    if (sessionExpired && localStorage.getItem('kb_token') === token) {
+      localStorage.removeItem('kb_token');
+      localStorage.removeItem('kb_user');
+      window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+    }
 
     const message = Array.isArray(detail)
       ? detail.map(item => item.msg || JSON.stringify(item)).join(', ')
@@ -48,7 +58,11 @@ async function req(path, opts = {}) {
         ? JSON.stringify(detail)
         : detail || 'Request failed';
 
-    throw new Error(message);
+    throw new Error(
+      sessionExpired
+        ? 'Your session expired. Please sign in again.'
+        : message
+    );
   }
 
   return data;
@@ -90,6 +104,21 @@ function App() {
   const [lastSeq, setLastSeq] = useState(0);
 
   const socket = useRef(null);
+
+  useEffect(() => {
+    const handleExpiredSession = () => {
+      setUser(null);
+      setAuth('login');
+      setTab('account');
+      setAnswer('');
+      setError('Your session expired. Please sign in again.');
+    };
+
+    window.addEventListener(AUTH_EXPIRED_EVENT, handleExpiredSession);
+    return () => {
+      window.removeEventListener(AUTH_EXPIRED_EVENT, handleExpiredSession);
+    };
+  }, []);
 
   // Refresh match data
   const refresh = async () => {
@@ -321,7 +350,7 @@ function App() {
       await req(`/api/matches/${MATCH}/predictions`, {
         method: 'POST',
         body: JSON.stringify({
-          innings: 1,
+          innings: Number(score.innings || 1),
           over,
           bucket: pred
         })
@@ -348,8 +377,19 @@ function App() {
     [balls]
   );
 
-  const totalSix = balls.filter(b => b.runs === 6).length;
-  const totalFour = balls.filter(b => b.runs === 4).length;
+  const currentInnings = Number(score.innings || 1);
+
+  const currentInningsBalls = balls.filter(
+    b => Number(b.innings) === currentInnings
+  );
+
+  const totalSix = currentInningsBalls.filter(
+    b => b.runs === 6
+  ).length;
+
+  const totalFour = currentInningsBalls.filter(
+    b => b.runs === 4
+  ).length;
 
   const nextOver =
     Math.floor(legalBalls / 6) +
@@ -425,7 +465,11 @@ function App() {
 
             <div className="versus">
               <span>VS</span>
-              <b>1st INNINGS</b>
+              <b>
+                {Number(score.innings || 1) === 1
+                  ? '1st INNINGS'
+                  : '2nd INNINGS'}
+              </b>
             </div>
 
             <div>
